@@ -305,7 +305,6 @@ impl Central for Adapter {
     }
 
     async fn peripheral(&self, id: &PeripheralId) -> Result<Peripheral> {
-        self.prune_stale_peripherals().await;
         self.manager
             .peripheral(id)
             .map(|p| p.with_keep_alive(&self.keep_alive))
