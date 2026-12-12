@@ -23,6 +23,7 @@ use crate::api::{
     CharPropFlags, Characteristic, Descriptor, RetrievePeripheralsOptions, ScanFilter, Service,
     WriteType,
 };
+use crate::common::adapter_manager::PERIPHERAL_TIMEOUT;
 use futures::channel::mpsc::{self, Receiver, Sender};
 use futures::select;
 use futures::sink::SinkExt;
@@ -43,6 +44,7 @@ use std::{
     future::Future,
     ops::Deref,
     thread,
+    time::Instant,
 };
 use tokio::runtime;
 use uuid::Uuid;
@@ -275,6 +277,7 @@ struct PeripheralInternal {
     pub services_discovered_future_state: VecDeque<CoreBluetoothReplyStateShared>,
     pub read_rssi_future_state: VecDeque<CoreBluetoothReplyStateShared>,
     pub write_without_response_queue: VecDeque<PendingWriteWithoutResponse>,
+    pub last_seen: Option<Instant>,
 }
 
 impl Debug for PeripheralInternal {
@@ -313,6 +316,7 @@ impl PeripheralInternal {
             services_discovered_future_state: VecDeque::with_capacity(2),
             read_rssi_future_state: VecDeque::with_capacity(4),
             write_without_response_queue: VecDeque::new(),
+            last_seen: Some(Instant::now()),
         }
     }
 
@@ -1043,16 +1047,23 @@ impl CoreBluetoothInternal {
                 event_receiver,
             })
             .await;
-        } else if local_name.is_none() && advertisement_name.is_none() {
-            self.dispatch_event(CoreBluetoothEvent::DeviceSeen { uuid })
-                .await;
         } else {
-            self.dispatch_event(CoreBluetoothEvent::DeviceUpdated {
-                uuid,
-                local_name,
-                advertisement_name,
-            })
-            .await;
+            if let Some(p) = self.peripherals.get_mut(&uuid)
+                && let Some(seen) = &mut p.last_seen
+            {
+                *seen = Instant::now();
+            }
+            if local_name.is_none() && advertisement_name.is_none() {
+                self.dispatch_event(CoreBluetoothEvent::DeviceSeen { uuid })
+                    .await;
+            } else {
+                self.dispatch_event(CoreBluetoothEvent::DeviceUpdated {
+                    uuid,
+                    local_name,
+                    advertisement_name,
+                })
+                .await;
+            }
         }
     }
 
@@ -1124,6 +1135,7 @@ impl CoreBluetoothInternal {
 
     fn on_peripheral_connect(&mut self, peripheral_uuid: Uuid) {
         if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
+            peripheral.last_seen = None;
             if peripheral.connected_future_state.is_empty() {
                 debug!(
                     "Ignoring duplicate connection callback for peripheral {}",
@@ -1321,6 +1333,9 @@ impl CoreBluetoothInternal {
         trace!("Trying to connect peripheral!");
         if let Some(p) = self.peripherals.get_mut(&peripheral_uuid) {
             trace!("Connecting peripheral!");
+            if let Some(seen) = &mut p.last_seen {
+                *seen = Instant::now();
+            }
             p.connected_future_state.push_back(fut);
             unsafe { self.manager.connectPeripheral_options(&p.peripheral, None) };
         } else {
@@ -1362,7 +1377,10 @@ impl CoreBluetoothInternal {
         for uuid in uuids {
             if let Some(p) = self.peripherals.get(&uuid)
                 && (unsafe { p.peripheral.state() } != CBPeripheralState::Disconnected
-                    || !p.connected_future_state.is_empty())
+                    || !p.connected_future_state.is_empty()
+                    || !p
+                        .last_seen
+                        .is_some_and(|seen| seen.elapsed() >= PERIPHERAL_TIMEOUT))
             {
                 continue;
             }
@@ -1782,11 +1800,13 @@ impl CoreBluetoothInternal {
             let local_name = peripheral_name.map(|name| name.to_string());
             let event_receiver = if let Some(existing) = self.peripherals.get_mut(&uuid) {
                 existing.peripheral = peripheral;
+                existing.last_seen = None;
                 None
             } else {
                 let (event_sender, event_receiver) = mpsc::channel(256);
-                self.peripherals
-                    .insert(uuid, PeripheralInternal::new(peripheral, event_sender));
+                let mut internal = PeripheralInternal::new(peripheral, event_sender);
+                internal.last_seen = None;
+                self.peripherals.insert(uuid, internal);
                 Some(event_receiver)
             };
             peripherals.push(RetrievedPeripheral {

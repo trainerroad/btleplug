@@ -18,17 +18,19 @@ use futures::stream::{Stream, StreamExt};
 use log::{debug, trace};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
-const PERIPHERAL_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) const PERIPHERAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct TrackedPeripheral<PeripheralType> {
     peripheral: PeripheralType,
     last_seen: Option<Instant>,
-    connection_operations: usize,
+    connection_operations: Arc<AtomicUsize>,
 }
 
 impl<PeripheralType> TrackedPeripheral<PeripheralType> {
@@ -47,16 +49,15 @@ where
     events_channel: broadcast::Sender<CentralEvent>,
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) struct ConnectionOperationGuard<PeripheralType: Peripheral> {
-    manager: Arc<AdapterManager<PeripheralType>>,
-    id: PeripheralId,
+#[cfg_attr(not(any(target_vendor = "apple", target_os = "windows")), allow(dead_code))]
+pub(crate) struct ConnectionOperationGuard {
+    counter: Option<Arc<AtomicUsize>>,
 }
 
-impl<PeripheralType: Peripheral> Drop for ConnectionOperationGuard<PeripheralType> {
+impl Drop for ConnectionOperationGuard {
     fn drop(&mut self) {
-        if let Some(mut tracked) = self.manager.peripherals.get_mut(&self.id) {
-            tracked.connection_operations = tracked.connection_operations.saturating_sub(1);
+        if let Some(counter) = &self.counter {
+            counter.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -112,7 +113,7 @@ where
                 .insert(TrackedPeripheral {
                     peripheral,
                     last_seen: Some(Instant::now()),
-                    connection_operations: 0,
+                    connection_operations: Arc::new(AtomicUsize::new(0)),
                 })
                 .peripheral
                 .clone(),
@@ -127,7 +128,7 @@ where
                 .or_insert_with(|| TrackedPeripheral {
                     peripheral,
                     last_seen: None,
-                    connection_operations: 0,
+                    connection_operations: Arc::new(AtomicUsize::new(0)),
                 });
         tracked.last_seen = None;
         tracked.peripheral.clone()
@@ -150,24 +151,23 @@ where
         }
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub(crate) fn track_connection_operation(
-        self: &Arc<Self>,
-        id: PeripheralId,
-    ) -> ConnectionOperationGuard<PeripheralType> {
-        if let Some(mut tracked) = self.peripherals.get_mut(&id) {
-            tracked.connection_operations += 1;
-        }
-        ConnectionOperationGuard {
-            manager: self.clone(),
-            id,
-        }
+    #[cfg_attr(not(any(target_vendor = "apple", target_os = "windows")), allow(dead_code))]
+    pub(crate) fn track_connection_operation(&self, id: &PeripheralId) -> ConnectionOperationGuard {
+        let counter = self.peripherals.get(id).map(|tracked| {
+            let counter = Arc::clone(&tracked.connection_operations);
+            counter.fetch_add(1, Ordering::AcqRel);
+            counter
+        });
+        ConnectionOperationGuard { counter }
     }
 
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn expired_peripherals(&self) -> Vec<PeripheralId> {
         self.peripherals
             .iter()
-            .filter(|entry| entry.is_stale() && entry.connection_operations == 0)
+            .filter(|entry| {
+                entry.is_stale() && entry.connection_operations.load(Ordering::Acquire) == 0
+            })
             .map(|entry| entry.key().clone())
             .collect()
     }
@@ -184,7 +184,8 @@ where
                     if self
                         .peripherals
                         .remove_if(&id, |_, tracked| {
-                            tracked.is_stale() && tracked.connection_operations == 0
+                            tracked.is_stale()
+                                && tracked.connection_operations.load(Ordering::Acquire) == 0
                         })
                         .is_some()
                     {
@@ -385,14 +386,19 @@ mod tests {
         let id = peripheral.id();
         manager.add_peripheral(peripheral);
         expire(&manager, &id);
-        let operation = manager.track_connection_operation(id.clone());
+        let operation = manager.track_connection_operation(&id);
 
         assert!(manager.prune_stale_peripherals().await.is_empty());
         assert!(manager.peripheral(&id).is_some());
 
         drop(operation);
         assert_eq!(
-            manager.peripherals.get(&id).unwrap().connection_operations,
+            manager
+                .peripherals
+                .get(&id)
+                .unwrap()
+                .connection_operations
+                .load(Ordering::Acquire),
             0
         );
     }
@@ -474,5 +480,34 @@ mod tests {
 
         assert!(manager.prune_stale_peripherals().await.is_empty());
         assert!(manager.peripherals.get(&id).unwrap().last_seen.is_none());
+    }
+
+    #[tokio::test]
+    async fn connection_operation_guard_blocks_expiry_and_is_aba_safe() {
+        let manager = Arc::new(AdapterManager::default());
+        let id = manager.add_peripheral(TestPeripheral::new()).id();
+        expire(&manager, &id);
+
+        let absent_guard = {
+            let m2 = AdapterManager::<TestPeripheral>::default();
+            m2.track_connection_operation(&id)
+        };
+        drop(absent_guard);
+
+        let first_guard = manager.track_connection_operation(&id);
+        assert!(manager.expired_peripherals().is_empty());
+
+        manager.clear_peripherals();
+        manager.add_peripheral(TestPeripheral::new());
+        expire(&manager, &id);
+        let second_guard = manager.track_connection_operation(&id);
+
+        drop(first_guard);
+        assert!(manager.expired_peripherals().is_empty());
+        assert!(manager.prune_stale_peripherals().await.is_empty());
+
+        drop(second_guard);
+        assert_eq!(manager.expired_peripherals(), vec![id.clone()]);
+        assert_eq!(manager.prune_stale_peripherals().await, vec![id]);
     }
 }

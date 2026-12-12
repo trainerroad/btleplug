@@ -438,6 +438,11 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn connect(&self) -> Result<()> {
+        let _connection_guard = self
+            .shared
+            .manager
+            .upgrade()
+            .map(|manager| manager.track_connection_operation(&self.shared.uuid.into()));
         let fut = CoreBluetoothReplyFuture::default();
         self.shared
             .message_sender
@@ -463,6 +468,11 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn disconnect(&self) -> Result<()> {
+        let _connection_guard = self
+            .shared
+            .manager
+            .upgrade()
+            .map(|manager| manager.track_connection_operation(&self.shared.uuid.into()));
         let fut = CoreBluetoothReplyFuture::default();
         self.shared
             .message_sender

@@ -253,7 +253,6 @@ impl Central for Adapter {
     }
 
     async fn peripheral(&self, id: &PeripheralId) -> Result<Peripheral> {
-        self.prune_stale_peripherals().await;
         self.manager.peripheral(id).ok_or(Error::DeviceNotFound)
     }
 

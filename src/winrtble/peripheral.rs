@@ -484,7 +484,7 @@ impl ApiPeripheral for Peripheral {
             .shared
             .adapter
             .upgrade()
-            .map(|adapter| adapter.track_connection_operation(self.id()));
+            .map(|adapter| adapter.track_connection_operation(&self.id()));
         {
             let device_guard = self.shared.device.lock().await;
             if let Some(d) = &*device_guard
@@ -550,7 +550,7 @@ impl ApiPeripheral for Peripheral {
             .shared
             .adapter
             .upgrade()
-            .map(|adapter| adapter.track_connection_operation(self.id()));
+            .map(|adapter| adapter.track_connection_operation(&self.id()));
         // We need to clear the services because if this device is re-connected,
         // the cached service objects will no longer be valid (they must be refreshed).
         self.shared.ble_services.clear();
