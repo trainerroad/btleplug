@@ -44,7 +44,7 @@ use uuid::Uuid;
     serde(crate = "serde_cr")
 )]
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct PeripheralId(Uuid);
+pub struct PeripheralId(pub(super) Uuid);
 
 impl Display for PeripheralId {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
@@ -146,20 +146,25 @@ impl Peripheral {
                         data,
                         rssi,
                     )) => {
-                        let mut properties = shared.properties.lock().unwrap();
-                        properties.rssi = Some(rssi);
-                        properties
-                            .manufacturer_data
-                            .insert(manufacturer_id, data.clone());
+                        let manufacturer_data = {
+                            let mut properties = shared.properties.lock().unwrap();
+                            properties.rssi = Some(rssi);
+                            properties
+                                .manufacturer_data
+                                .insert(manufacturer_id, data.clone());
+                            properties.manufacturer_data.clone()
+                        };
                         shared.emit_event(CentralEvent::ManufacturerDataAdvertisement {
                             id: shared.uuid.into(),
-                            manufacturer_data: properties.manufacturer_data.clone(),
+                            manufacturer_data,
                         });
                     }
                     Some(PeripheralEventInternal::ServiceData(service_data, rssi)) => {
-                        let mut properties = shared.properties.lock().unwrap();
-                        properties.rssi = Some(rssi);
-                        properties.service_data.extend(service_data.clone());
+                        {
+                            let mut properties = shared.properties.lock().unwrap();
+                            properties.rssi = Some(rssi);
+                            properties.service_data.extend(service_data.clone());
+                        }
 
                         shared.emit_event(CentralEvent::ServiceDataAdvertisement {
                             id: shared.uuid.into(),
@@ -167,9 +172,11 @@ impl Peripheral {
                         });
                     }
                     Some(PeripheralEventInternal::Services(services, rssi)) => {
-                        let mut properties = shared.properties.lock().unwrap();
-                        properties.rssi = Some(rssi);
-                        properties.services = services.clone();
+                        {
+                            let mut properties = shared.properties.lock().unwrap();
+                            properties.rssi = Some(rssi);
+                            properties.services = services.clone();
+                        }
 
                         shared.emit_event(CentralEvent::ServicesAdvertisement {
                             id: shared.uuid.into(),
