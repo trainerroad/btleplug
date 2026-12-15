@@ -15,16 +15,17 @@ use crate::api::{CentralEvent, Peripheral};
 use crate::platform::PeripheralId;
 use dashmap::{DashMap, mapref::entry::Entry};
 use futures::stream::{Stream, StreamExt};
-use log::{debug, trace};
+use log::{debug, trace, warn};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) const PERIPHERAL_TIMEOUT: Duration = Duration::from_secs(30);
+const EVENTS_CHANNEL_CAPACITY: usize = 1024;
 
 #[derive(Debug)]
 struct TrackedPeripheral<PeripheralType> {
@@ -67,7 +68,7 @@ impl Drop for ConnectionOperationGuard {
 
 impl<PeripheralType: Peripheral + 'static> Default for AdapterManager<PeripheralType> {
     fn default() -> Self {
-        let (broadcast_sender, _) = broadcast::channel(16);
+        let (broadcast_sender, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
         AdapterManager {
             peripherals: DashMap::new(),
             events_channel: broadcast_sender,
@@ -104,7 +105,15 @@ where
 
     pub fn event_stream(&self) -> Pin<Box<dyn Stream<Item = CentralEvent> + Send>> {
         let receiver = self.events_channel.subscribe();
-        Box::pin(BroadcastStream::new(receiver).filter_map(|x| async move { x.ok() }))
+        Box::pin(BroadcastStream::new(receiver).filter_map(|x| async move {
+            match x {
+                Ok(event) => Some(event),
+                Err(BroadcastStreamRecvError::Lagged(skipped)) => {
+                    warn!("Central event stream lagged, skipped {skipped} events");
+                    None
+                }
+            }
+        }))
     }
 
     /// Inserts a peripheral if absent and returns the retained instance,
@@ -515,5 +524,90 @@ mod tests {
         drop(second_guard);
         assert_eq!(manager.expired_peripherals(), vec![id.clone()]);
         assert_eq!(manager.prune_stale_peripherals().await, vec![id]);
+    }
+
+    fn test_peripheral_id(index: usize) -> PeripheralId {
+        #[cfg(target_vendor = "apple")]
+        {
+            uuid::Uuid::from_u128(index as u128).into()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let bytes = (index as u64).to_be_bytes();
+            BDAddr::from([bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]).into()
+        }
+    }
+
+    #[tokio::test]
+    async fn event_stream_delivers_burst_beyond_legacy_capacity_without_drops() {
+        const BURST_LEN: usize = 64;
+        let manager = AdapterManager::<TestPeripheral>::default();
+        let mut stream = manager.event_stream();
+
+        for i in 0..BURST_LEN {
+            let id = test_peripheral_id(i);
+            let event = match i % 3 {
+                0 => CentralEvent::DeviceDiscovered(id),
+                1 => CentralEvent::DeviceConnected(id),
+                _ => CentralEvent::DeviceDisconnected(id),
+            };
+            manager.emit(event);
+        }
+        drop(manager);
+
+        let mut received = Vec::with_capacity(BURST_LEN);
+        while let Some(event) = stream.next().await {
+            received.push(event);
+        }
+
+        assert_eq!(received.len(), BURST_LEN);
+        for (i, event) in received.into_iter().enumerate() {
+            let expected_id = test_peripheral_id(i);
+            match (i % 3, event) {
+                (0, CentralEvent::DeviceDiscovered(id)) => assert_eq!(id, expected_id),
+                (1, CentralEvent::DeviceConnected(id)) => assert_eq!(id, expected_id),
+                (2, CentralEvent::DeviceDisconnected(id)) => assert_eq!(id, expected_id),
+                (_, other) => panic!("unexpected event at index {i}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn event_stream_recovers_after_capacity_overflow() {
+        const OVERFLOW: usize = 32;
+        let manager = AdapterManager::<TestPeripheral>::default();
+        let mut stream = manager.event_stream();
+
+        for i in 0..(EVENTS_CHANNEL_CAPACITY + OVERFLOW) {
+            manager.emit(CentralEvent::DeviceDiscovered(test_peripheral_id(i)));
+        }
+
+        let mut retained = Vec::with_capacity(EVENTS_CHANNEL_CAPACITY);
+        for _ in 0..EVENTS_CHANNEL_CAPACITY {
+            retained.push(stream.next().await.expect("expected retained event"));
+        }
+
+        for (offset, event) in retained.into_iter().enumerate() {
+            let expected_id = test_peripheral_id(OVERFLOW + offset);
+            match event {
+                CentralEvent::DeviceDiscovered(id) => assert_eq!(id, expected_id),
+                other => panic!("unexpected retained event at offset {offset}: {other:?}"),
+            }
+        }
+
+        let follow_up_id = test_peripheral_id(EVENTS_CHANNEL_CAPACITY + OVERFLOW + 1);
+        manager.emit(CentralEvent::DeviceConnected(follow_up_id.clone()));
+        manager.emit(CentralEvent::DeviceDisconnected(follow_up_id.clone()));
+        drop(manager);
+
+        match stream.next().await {
+            Some(CentralEvent::DeviceConnected(id)) => assert_eq!(id, follow_up_id),
+            other => panic!("expected follow-up DeviceConnected, got {other:?}"),
+        }
+        match stream.next().await {
+            Some(CentralEvent::DeviceDisconnected(id)) => assert_eq!(id, follow_up_id),
+            other => panic!("expected follow-up DeviceDisconnected, got {other:?}"),
+        }
+        assert!(stream.next().await.is_none());
     }
 }
