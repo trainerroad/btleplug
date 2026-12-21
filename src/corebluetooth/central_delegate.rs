@@ -86,12 +86,13 @@ pub enum CentralDelegateEvent {
     },
     DiscoveredCharacteristicDescriptors {
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
+        service_uuid: Option<Uuid>,
         characteristic_uuid: Uuid,
         descriptors: HashMap<Uuid, Retained<CBDescriptor>>,
         /// True if CB reported an error; `descriptors` is then an empty
         /// placeholder, not the characteristic's real (possibly now-empty) set.
         error: bool,
+        orphaned_characteristic: Option<Retained<CBCharacteristic>>,
     },
     ConnectedDevice {
         peripheral_uuid: Uuid,
@@ -105,37 +106,42 @@ pub enum CentralDelegateEvent {
     },
     CharacteristicNotificationStateUpdated {
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
+        service_uuid: Option<Uuid>,
         characteristic_uuid: Uuid,
         error: Option<String>,
+        orphaned_characteristic: Option<Retained<CBCharacteristic>>,
     },
     CharacteristicNotified {
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
+        service_uuid: Option<Uuid>,
         characteristic_uuid: Uuid,
         data: Vec<u8>,
         error: Option<String>,
+        orphaned_characteristic: Option<Retained<CBCharacteristic>>,
     },
     CharacteristicWritten {
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
+        service_uuid: Option<Uuid>,
         characteristic_uuid: Uuid,
         error: Option<String>,
+        orphaned_characteristic: Option<Retained<CBCharacteristic>>,
     },
     DescriptorNotified {
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
+        service_uuid: Option<Uuid>,
+        characteristic_uuid: Option<Uuid>,
         descriptor_uuid: Uuid,
         data: Vec<u8>,
         error: Option<String>,
+        orphaned_descriptor: Option<Retained<CBDescriptor>>,
     },
     DescriptorWritten {
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
+        service_uuid: Option<Uuid>,
+        characteristic_uuid: Option<Uuid>,
         descriptor_uuid: Uuid,
         error: Option<String>,
+        orphaned_descriptor: Option<Retained<CBDescriptor>>,
     },
     TxPowerLevel {
         peripheral_uuid: Uuid,
@@ -197,6 +203,7 @@ impl Debug for CentralDelegateEvent {
                 characteristic_uuid,
                 descriptors,
                 error,
+                ..
             } => f
                 .debug_struct("DiscoveredCharacteristicDescriptors")
                 .field("peripheral_uuid", peripheral_uuid)
@@ -610,41 +617,50 @@ define_class!(
             );
             // Send the event even on error when the characteristic is associated
             // with a service, so discover_services() can complete.
-            let mut descriptors = HashMap::new();
-            if error.is_some() {
-                warn!(
-                    "Error discovering descriptors for characteristic {}, continuing with empty descriptors: {}",
-                    characteristic_debug(characteristic),
-                    localized_description(error)
-                );
-            }
-            if error.is_none() {
-                let descs = unsafe { characteristic.descriptors() }.unwrap_or_default();
-                for d in descs {
-                    let raw_uuid = unsafe { d.UUID() };
-                    let uuid = cbuuid_to_uuid(&raw_uuid);
-                    descriptors.insert(uuid, d);
-                }
-            }
             let id = unsafe { peripheral.identifier() };
             let peripheral_uuid = nsuuid_to_uuid(&id);
-            let Some(service) = (unsafe { characteristic.service() }) else {
-                warn!(
-                    "Descriptor discovery completed for characteristic {} without an associated service",
-                    characteristic_debug(characteristic)
-                );
-                return;
-            };
-            let raw_service_uuid = unsafe { service.UUID() };
-            let service_uuid = cbuuid_to_uuid(&raw_service_uuid);
             let raw_char_uuid = unsafe { characteristic.UUID() };
             let characteristic_uuid = cbuuid_to_uuid(&raw_char_uuid);
+            let mut descriptors = HashMap::new();
+            let (service_uuid, orphaned_characteristic, had_error) =
+                match unsafe { characteristic.service() } {
+                    Some(service) => {
+                        if error.is_some() {
+                            warn!(
+                                "Error discovering descriptors for characteristic {}, continuing with empty descriptors: {}",
+                                characteristic_debug(characteristic),
+                                localized_description(error)
+                            );
+                        } else {
+                            let descs = unsafe { characteristic.descriptors() }.unwrap_or_default();
+                            for d in descs {
+                                let raw_uuid = unsafe { d.UUID() };
+                                let uuid = cbuuid_to_uuid(&raw_uuid);
+                                descriptors.insert(uuid, d);
+                            }
+                        }
+                        let raw_service_uuid = unsafe { service.UUID() };
+                        (Some(cbuuid_to_uuid(&raw_service_uuid)), None, error.is_some())
+                    }
+                    None => {
+                        warn!(
+                            "Descriptor discovery completed for characteristic {} without an associated service",
+                            characteristic_debug(characteristic)
+                        );
+                        (
+                            None,
+                            unsafe { Retained::retain(characteristic as *const _ as *mut _) },
+                            true,
+                        )
+                    }
+                };
             self.send_event(CentralDelegateEvent::DiscoveredCharacteristicDescriptors {
                 peripheral_uuid,
                 service_uuid,
                 characteristic_uuid,
                 descriptors,
-                error: error.is_some(),
+                error: had_error,
+                orphaned_characteristic,
             });
         }
 
@@ -661,25 +677,44 @@ define_class!(
                 characteristic_debug(characteristic),
                 localized_description(error)
             );
-            let Some(service) = (unsafe { characteristic.service() }) else {
-                warn!(
-                    "Characteristic value update for {} has no associated service",
-                    characteristic_debug(characteristic)
-                );
-                return;
-            };
             let id = unsafe { peripheral.identifier() };
             let peripheral_uuid = nsuuid_to_uuid(&id);
-            let raw_service_uuid = unsafe { service.UUID() };
-            let service_uuid = cbuuid_to_uuid(&raw_service_uuid);
             let raw_char_uuid = unsafe { characteristic.UUID() };
             let characteristic_uuid = cbuuid_to_uuid(&raw_char_uuid);
+            let error_description = error.map(|e| e.localizedDescription().to_string());
+            let (service_uuid, orphaned_characteristic, data, event_error) =
+                match unsafe { characteristic.service() } {
+                    Some(service) => {
+                        let raw_service_uuid = unsafe { service.UUID() };
+                        (
+                            Some(cbuuid_to_uuid(&raw_service_uuid)),
+                            None,
+                            get_characteristic_value(characteristic),
+                            error_description,
+                        )
+                    }
+                    None => {
+                        warn!(
+                            "Characteristic value update for {} has no associated service",
+                            characteristic_debug(characteristic)
+                        );
+                        (
+                            None,
+                            unsafe { Retained::retain(characteristic as *const _ as *mut _) },
+                            Vec::new(),
+                            Some(error_description.unwrap_or_else(|| {
+                                "Characteristic has no associated service".to_string()
+                            })),
+                        )
+                    }
+                };
             self.send_event(CentralDelegateEvent::CharacteristicNotified {
                 peripheral_uuid,
                 service_uuid,
                 characteristic_uuid,
-                data: get_characteristic_value(characteristic),
-                error: error.map(|e| e.localizedDescription().to_string()),
+                data,
+                error: event_error,
+                orphaned_characteristic,
             });
         }
 
@@ -696,24 +731,41 @@ define_class!(
                 characteristic_debug(characteristic),
                 localized_description(error)
             );
-            let Some(service) = (unsafe { characteristic.service() }) else {
-                warn!(
-                    "Characteristic write for {} has no associated service",
-                    characteristic_debug(characteristic)
-                );
-                return;
-            };
             let id = unsafe { peripheral.identifier() };
             let peripheral_uuid = nsuuid_to_uuid(&id);
-            let raw_service_uuid = unsafe { service.UUID() };
-            let service_uuid = cbuuid_to_uuid(&raw_service_uuid);
             let raw_char_uuid = unsafe { characteristic.UUID() };
             let characteristic_uuid = cbuuid_to_uuid(&raw_char_uuid);
+            let error_description = error.map(|e| e.localizedDescription().to_string());
+            let (service_uuid, orphaned_characteristic, event_error) =
+                match unsafe { characteristic.service() } {
+                    Some(service) => {
+                        let raw_service_uuid = unsafe { service.UUID() };
+                        (
+                            Some(cbuuid_to_uuid(&raw_service_uuid)),
+                            None,
+                            error_description,
+                        )
+                    }
+                    None => {
+                        warn!(
+                            "Characteristic write for {} has no associated service",
+                            characteristic_debug(characteristic)
+                        );
+                        (
+                            None,
+                            unsafe { Retained::retain(characteristic as *const _ as *mut _) },
+                            Some(error_description.unwrap_or_else(|| {
+                                "Characteristic has no associated service".to_string()
+                            })),
+                        )
+                    }
+                };
             self.send_event(CentralDelegateEvent::CharacteristicWritten {
                 peripheral_uuid,
                 service_uuid,
                 characteristic_uuid,
-                error: error.map(|e| e.localizedDescription().to_string()),
+                error: event_error,
+                orphaned_characteristic,
             });
         }
 
@@ -727,17 +779,33 @@ define_class!(
             trace!("delegate_peripheral_didupdatenotificationstateforcharacteristic_error");
             let id = unsafe { peripheral.identifier() };
             let peripheral_uuid = nsuuid_to_uuid(&id);
-            let Some(service) = (unsafe { characteristic.service() }) else {
-                warn!(
-                    "Notification state update for {} has no associated service",
-                    characteristic_debug(characteristic)
-                );
-                return;
-            };
-            let raw_service_uuid = unsafe { service.UUID() };
-            let service_uuid = cbuuid_to_uuid(&raw_service_uuid);
             let raw_char_uuid = unsafe { characteristic.UUID() };
             let characteristic_uuid = cbuuid_to_uuid(&raw_char_uuid);
+            let error_description = error.map(|e| e.localizedDescription().to_string());
+            let (service_uuid, orphaned_characteristic, event_error) =
+                match unsafe { characteristic.service() } {
+                    Some(service) => {
+                        let raw_service_uuid = unsafe { service.UUID() };
+                        (
+                            Some(cbuuid_to_uuid(&raw_service_uuid)),
+                            None,
+                            error_description,
+                        )
+                    }
+                    None => {
+                        warn!(
+                            "Notification state update for {} has no associated service",
+                            characteristic_debug(characteristic)
+                        );
+                        (
+                            None,
+                            unsafe { Retained::retain(characteristic as *const _ as *mut _) },
+                            Some(error_description.unwrap_or_else(|| {
+                                "Characteristic has no associated service".to_string()
+                            })),
+                        )
+                    }
+                };
             // The callback only reports the outcome of a setNotifyValue
             // request; isNotifying describes the current state and does not
             // identify the requested direction, so the event carries no
@@ -746,7 +814,8 @@ define_class!(
                 peripheral_uuid,
                 service_uuid,
                 characteristic_uuid,
-                error: error.map(|e| e.localizedDescription().to_string()),
+                error: event_error,
+                orphaned_characteristic,
             });
         }
 
@@ -784,40 +853,73 @@ define_class!(
                 descriptor_debug(descriptor),
                 localized_description(error)
             );
-            let Some(characteristic) = (unsafe { descriptor.characteristic() }) else {
-                warn!(
-                    "Descriptor value update for {} has no associated characteristic",
-                    descriptor_debug(descriptor)
-                );
-                return;
-            };
-            let Some(service) = (unsafe { characteristic.service() }) else {
-                warn!(
-                    "Descriptor value update for {} has no associated service",
-                    descriptor_debug(descriptor)
-                );
-                return;
-            };
             let id = unsafe { peripheral.identifier() };
             let peripheral_uuid = nsuuid_to_uuid(&id);
-            let raw_service_uuid = unsafe { service.UUID() };
-            let service_uuid = cbuuid_to_uuid(&raw_service_uuid);
-            let raw_char_uuid = unsafe { characteristic.UUID() };
-            let characteristic_uuid = cbuuid_to_uuid(&raw_char_uuid);
             let raw_desc_uuid = unsafe { descriptor.UUID() };
             let descriptor_uuid = cbuuid_to_uuid(&raw_desc_uuid);
-            let data = if error.is_some() {
-                Vec::new()
-            } else {
-                get_descriptor_value(descriptor)
-            };
+            let error_description = error.map(|e| e.localizedDescription().to_string());
+            let (service_uuid, characteristic_uuid, orphaned_descriptor, data, event_error) =
+                match unsafe { descriptor.characteristic() } {
+                    Some(characteristic) => {
+                        let raw_char_uuid = unsafe { characteristic.UUID() };
+                        let char_uuid = cbuuid_to_uuid(&raw_char_uuid);
+                        match unsafe { characteristic.service() } {
+                            Some(service) => {
+                                let raw_service_uuid = unsafe { service.UUID() };
+                                let data = if error.is_some() {
+                                    Vec::new()
+                                } else {
+                                    get_descriptor_value(descriptor)
+                                };
+                                (
+                                    Some(cbuuid_to_uuid(&raw_service_uuid)),
+                                    Some(char_uuid),
+                                    None,
+                                    data,
+                                    error_description,
+                                )
+                            }
+                            None => {
+                                warn!(
+                                    "Descriptor value update for {} has no associated service",
+                                    descriptor_debug(descriptor)
+                                );
+                                (
+                                    None,
+                                    Some(char_uuid),
+                                    unsafe { Retained::retain(descriptor as *const _ as *mut _) },
+                                    Vec::new(),
+                                    Some(error_description.unwrap_or_else(|| {
+                                        "Descriptor has no associated service".to_string()
+                                    })),
+                                )
+                            }
+                        }
+                    }
+                    None => {
+                        warn!(
+                            "Descriptor value update for {} has no associated characteristic",
+                            descriptor_debug(descriptor)
+                        );
+                        (
+                            None,
+                            None,
+                            unsafe { Retained::retain(descriptor as *const _ as *mut _) },
+                            Vec::new(),
+                            Some(error_description.unwrap_or_else(|| {
+                                "Descriptor has no associated characteristic".to_string()
+                            })),
+                        )
+                    }
+                };
             self.send_event(CentralDelegateEvent::DescriptorNotified {
                 peripheral_uuid,
                 service_uuid,
                 characteristic_uuid,
                 descriptor_uuid,
                 data,
-                error: error.map(|e| e.localizedDescription().to_string()),
+                error: event_error,
+                orphaned_descriptor,
             });
         }
 
@@ -834,34 +936,64 @@ define_class!(
                 descriptor_debug(descriptor),
                 localized_description(error)
             );
-            let Some(characteristic) = (unsafe { descriptor.characteristic() }) else {
-                warn!(
-                    "Descriptor write for {} has no associated characteristic",
-                    descriptor_debug(descriptor)
-                );
-                return;
-            };
-            let Some(service) = (unsafe { characteristic.service() }) else {
-                warn!(
-                    "Descriptor write for {} has no associated service",
-                    descriptor_debug(descriptor)
-                );
-                return;
-            };
             let id = unsafe { peripheral.identifier() };
             let peripheral_uuid = nsuuid_to_uuid(&id);
-            let raw_service_uuid = unsafe { service.UUID() };
-            let service_uuid = cbuuid_to_uuid(&raw_service_uuid);
-            let raw_char_uuid = unsafe { characteristic.UUID() };
-            let characteristic_uuid = cbuuid_to_uuid(&raw_char_uuid);
             let raw_desc_uuid = unsafe { descriptor.UUID() };
             let descriptor_uuid = cbuuid_to_uuid(&raw_desc_uuid);
+            let error_description = error.map(|e| e.localizedDescription().to_string());
+            let (service_uuid, characteristic_uuid, orphaned_descriptor, event_error) =
+                match unsafe { descriptor.characteristic() } {
+                    Some(characteristic) => {
+                        let raw_char_uuid = unsafe { characteristic.UUID() };
+                        let char_uuid = cbuuid_to_uuid(&raw_char_uuid);
+                        match unsafe { characteristic.service() } {
+                            Some(service) => {
+                                let raw_service_uuid = unsafe { service.UUID() };
+                                (
+                                    Some(cbuuid_to_uuid(&raw_service_uuid)),
+                                    Some(char_uuid),
+                                    None,
+                                    error_description,
+                                )
+                            }
+                            None => {
+                                warn!(
+                                    "Descriptor write for {} has no associated service",
+                                    descriptor_debug(descriptor)
+                                );
+                                (
+                                    None,
+                                    Some(char_uuid),
+                                    unsafe { Retained::retain(descriptor as *const _ as *mut _) },
+                                    Some(error_description.unwrap_or_else(|| {
+                                        "Descriptor has no associated service".to_string()
+                                    })),
+                                )
+                            }
+                        }
+                    }
+                    None => {
+                        warn!(
+                            "Descriptor write for {} has no associated characteristic",
+                            descriptor_debug(descriptor)
+                        );
+                        (
+                            None,
+                            None,
+                            unsafe { Retained::retain(descriptor as *const _ as *mut _) },
+                            Some(error_description.unwrap_or_else(|| {
+                                "Descriptor has no associated characteristic".to_string()
+                            })),
+                        )
+                    }
+                };
             self.send_event(CentralDelegateEvent::DescriptorWritten {
                 peripheral_uuid,
                 service_uuid,
                 characteristic_uuid,
                 descriptor_uuid,
-                error: error.map(|e| e.localizedDescription().to_string()),
+                error: event_error,
+                orphaned_descriptor,
             });
         }
 

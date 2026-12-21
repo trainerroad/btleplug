@@ -321,12 +321,14 @@ async fn deliver_notification_state_callback(
         service_uuid,
         characteristic_uuid,
         error: event_error,
+        orphaned_characteristic,
     } = event
     else {
         panic!("{context}: unexpected delegate event: {event:?}");
     };
     assert_eq!(peripheral_uuid, fixture.peripheral_uuid, "{context}");
-    assert_eq!(service_uuid, fixture.service_uuid, "{context}");
+    assert_eq!(service_uuid, Some(fixture.service_uuid), "{context}");
+    assert!(orphaned_characteristic.is_none(), "{context}");
     assert_eq!(
         characteristic_uuid, fixture.characteristics[characteristic_index].uuid,
         "{context}"
@@ -335,7 +337,7 @@ async fn deliver_notification_state_callback(
     assert_eq!(event_error, expected_error, "{context}");
     fixture
         .internal
-        .on_notification_state_updated(service_uuid, characteristic_uuid, event_error);
+        .on_notification_state_updated(service_uuid.unwrap(), characteristic_uuid, event_error);
     expected_error
 }
 
@@ -586,18 +588,20 @@ async fn descriptor_discovery_error_completes_service_discovery_without_descript
         characteristic_uuid: event_characteristic_uuid,
         descriptors,
         error: event_error,
+        orphaned_characteristic,
     } = event
     else {
         panic!("unexpected delegate event: {event:?}");
     };
     assert_eq!(event_peripheral_uuid, peripheral_uuid);
-    assert_eq!(event_service_uuid, service_uuid);
+    assert_eq!(event_service_uuid, Some(service_uuid));
+    assert!(orphaned_characteristic.is_none());
     assert_eq!(event_characteristic_uuid, characteristic_uuid);
     assert!(descriptors.is_empty());
     assert!(event_error);
 
     internal.set_characteristic_descriptors(
-        event_service_uuid,
+        event_service_uuid.unwrap(),
         event_characteristic_uuid,
         descriptors,
         event_error,
@@ -1312,6 +1316,104 @@ async fn cancelled_notification_waiter_does_not_steal_next_reply() {
         ),
         "survivor reply was not Ok"
     );
+}
+
+#[tokio::test]
+async fn abandoned_unsent_tail_notification_requests_are_pruned_before_submission() {
+    let characteristic_uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+    let mut fixture = NotificationFixture::new(&[characteristic_uuid]);
+
+    let first = CoreBluetoothReplyFuture::default();
+    fixture.internal.queue_notification_request(
+        fixture.service_uuid,
+        characteristic_uuid,
+        true,
+        first.get_state_clone(),
+    );
+
+    let initial_capacity = fixture
+        .internal
+        .services
+        .get(&fixture.service_uuid)
+        .unwrap()
+        .characteristics
+        .get(&characteristic_uuid)
+        .unwrap()
+        .notification_requests
+        .capacity();
+
+    for _ in 0..(initial_capacity * 4) {
+        let abandoned = CoreBluetoothReplyFuture::default();
+        let state = abandoned.get_state_clone();
+        drop(abandoned);
+        fixture.internal.queue_notification_request(
+            fixture.service_uuid,
+            characteristic_uuid,
+            false,
+            state,
+        );
+    }
+
+    let queued_after_burst = fixture
+        .internal
+        .services
+        .get(&fixture.service_uuid)
+        .unwrap()
+        .characteristics
+        .get(&characteristic_uuid)
+        .unwrap()
+        .notification_requests
+        .len();
+    assert!(
+        queued_after_burst <= initial_capacity,
+        "expected abandoned tail entries to be pruned at capacity {initial_capacity}, got {queued_after_burst}"
+    );
+
+    let mut survivor = CoreBluetoothReplyFuture::default();
+    fixture.internal.queue_notification_request(
+        fixture.service_uuid,
+        characteristic_uuid,
+        true,
+        survivor.get_state_clone(),
+    );
+
+    assert_eq!(
+        fixture.set_notify_calls(),
+        vec![RecordedSetNotify {
+            characteristic_uuid,
+            enabled: true
+        }]
+    );
+
+    deliver_notification_state_callback(&mut fixture, 0, None, "first").await;
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, first)
+            .await
+            .expect("first did not complete"),
+        CoreBluetoothReply::Ok
+    ));
+    assert_eq!(
+        fixture.set_notify_calls(),
+        vec![
+            RecordedSetNotify {
+                characteristic_uuid,
+                enabled: true
+            },
+            RecordedSetNotify {
+                characteristic_uuid,
+                enabled: true
+            },
+        ]
+    );
+    assert_pending(&mut survivor, "survivor").await;
+
+    deliver_notification_state_callback(&mut fixture, 0, None, "survivor").await;
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, survivor)
+            .await
+            .expect("survivor did not complete"),
+        CoreBluetoothReply::Ok
+    ));
 }
 
 #[tokio::test]
@@ -2423,10 +2525,13 @@ fn autorelease_pool_window_releases_autoreleased_objects() {
 
 #[test]
 fn write_characteristic_callback_with_nil_service_does_not_panic() {
-    let peripheral = test_peripheral_with_uuid(Uuid::from_u128(0x1111_2222_3333_4444));
+    let peripheral_uuid = Uuid::from_u128(0x1111_2222_3333_4444);
+    let service_uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+    let char_uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+    let peripheral = test_peripheral_with_uuid(peripheral_uuid);
     std::mem::forget(peripheral.clone());
 
-    let char_cbuuid = uuid_to_cbuuid(Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb));
+    let char_cbuuid = uuid_to_cbuuid(char_uuid);
     let characteristic = unsafe {
         CBMutableCharacteristic::initWithType_properties_value_permissions(
             CBMutableCharacteristic::alloc(),
@@ -2437,6 +2542,36 @@ fn write_characteristic_callback_with_nil_service_does_not_panic() {
         )
     };
     assert!(unsafe { characteristic.service() }.is_none());
+    let cb_char: Retained<CBCharacteristic> = Retained::into_super(characteristic.clone());
+
+    let (event_sender, _event_receiver) = mpsc::channel(4);
+    let mut internal =
+        PeripheralInternal::new(Retained::into_super(peripheral.clone()), event_sender);
+    internal.set_discovered_services(
+        HashMap::from([(service_uuid, make_test_service(service_uuid))]),
+        None,
+    );
+    internal.set_characteristics(
+        service_uuid,
+        HashMap::from([(char_uuid, cb_char.clone())]),
+        false,
+    );
+
+    let first_write = CoreBluetoothReplyFuture::default();
+    let second_write = CoreBluetoothReplyFuture::default();
+    let char_internal = internal
+        .services
+        .get_mut(&service_uuid)
+        .unwrap()
+        .characteristics
+        .get_mut(&char_uuid)
+        .unwrap();
+    char_internal
+        .write_future_state
+        .push_back(first_write.get_state_clone());
+    char_internal
+        .write_future_state
+        .push_back(second_write.get_state_clone());
 
     let (sender, mut receiver) = mpsc::channel(4);
     let delegate = CentralDelegate::new(sender);
@@ -2455,15 +2590,72 @@ fn write_characteristic_callback_with_nil_service_does_not_panic() {
         );
     }
 
+    for (expect_cb_err, write_future) in [(false, first_write), (true, second_write)] {
+        let event = receiver.try_recv().expect("expected fallback write event");
+        match event {
+            CentralDelegateEvent::CharacteristicWritten {
+                peripheral_uuid: ev_periph,
+                service_uuid: ev_svc,
+                characteristic_uuid: ev_char,
+                error: ev_err,
+                orphaned_characteristic,
+            } => {
+                assert_eq!(ev_periph, peripheral_uuid);
+                assert_eq!(ev_svc, None);
+                assert_eq!(ev_char, char_uuid);
+                let ev_err = ev_err.expect("expected fallback write error");
+                if expect_cb_err {
+                    assert_eq!(ev_err, err.localizedDescription().to_string());
+                }
+                let orphaned = orphaned_characteristic.expect("expected orphaned characteristic");
+                let (resolved_svc, resolved_char) = internal
+                    .find_service_uuid_for_characteristic(&orphaned)
+                    .expect("expected orphaned characteristic to resolve by identity");
+                assert_eq!((resolved_svc, resolved_char), (service_uuid, char_uuid));
+                let state = internal
+                    .services
+                    .get_mut(&resolved_svc)
+                    .unwrap()
+                    .characteristics
+                    .get_mut(&resolved_char)
+                    .unwrap()
+                    .write_future_state
+                    .pop_front()
+                    .expect("expected queued write waiter");
+                state
+                    .lock()
+                    .unwrap()
+                    .set_reply(CoreBluetoothReply::Err(ev_err));
+                let reply = futures::executor::block_on(write_future);
+                assert!(matches!(reply, CoreBluetoothReply::Err(_)));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert!(
+        internal
+            .services
+            .get(&service_uuid)
+            .unwrap()
+            .characteristics
+            .get(&char_uuid)
+            .unwrap()
+            .write_future_state
+            .is_empty()
+    );
     assert!(receiver.try_recv().is_err());
 }
 
 #[test]
 fn descriptor_callbacks_with_nil_back_pointers_do_not_panic() {
-    let peripheral = test_peripheral_with_uuid(Uuid::from_u128(0x2222_3333_4444_5555));
+    let peripheral_uuid = Uuid::from_u128(0x2222_3333_4444_5555);
+    let service_uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+    let char_uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+    let desc_uuid = Uuid::from_u128(0x00002902_0000_1000_8000_00805f9b34fb);
+    let peripheral = test_peripheral_with_uuid(peripheral_uuid);
     std::mem::forget(peripheral.clone());
 
-    let desc_cbuuid = uuid_to_cbuuid(Uuid::from_u128(0x00002902_0000_1000_8000_00805f9b34fb));
+    let desc_cbuuid = uuid_to_cbuuid(desc_uuid);
     let desc_value = NSData::from_vec(vec![0u8]);
     let standalone_descriptor = unsafe {
         CBMutableDescriptor::initWithType_value(
@@ -2474,7 +2666,7 @@ fn descriptor_callbacks_with_nil_back_pointers_do_not_panic() {
     };
     assert!(unsafe { standalone_descriptor.characteristic() }.is_none());
 
-    let char_cbuuid = uuid_to_cbuuid(Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb));
+    let char_cbuuid = uuid_to_cbuuid(char_uuid);
     let standalone_characteristic = unsafe {
         CBMutableCharacteristic::initWithType_properties_value_permissions(
             CBMutableCharacteristic::alloc(),
@@ -2496,7 +2688,29 @@ fn descriptor_callbacks_with_nil_back_pointers_do_not_panic() {
     unsafe { standalone_characteristic.setDescriptors(Some(&descriptors_array)) };
     assert!(unsafe { standalone_characteristic.service() }.is_none());
 
-    let (sender, mut receiver) = mpsc::channel(4);
+    let (event_sender, _event_receiver) = mpsc::channel(4);
+    let mut internal =
+        PeripheralInternal::new(Retained::into_super(peripheral.clone()), event_sender);
+    internal.set_discovered_services(
+        HashMap::from([(service_uuid, make_test_service(service_uuid))]),
+        None,
+    );
+    internal.set_characteristics(
+        service_uuid,
+        HashMap::from([(
+            char_uuid,
+            Retained::into_super(standalone_characteristic.clone()),
+        )]),
+        false,
+    );
+    internal.set_characteristic_descriptors(
+        service_uuid,
+        char_uuid,
+        HashMap::from([(desc_uuid, Retained::into_super(attached_descriptor.clone()))]),
+        false,
+    );
+
+    let (sender, mut receiver) = mpsc::channel(16);
     let delegate = CentralDelegate::new(sender);
     let err = NSError::new(1, ns_string!("BtlePlugCoreBluetoothTests"));
 
@@ -2517,7 +2731,249 @@ fn descriptor_callbacks_with_nil_back_pointers_do_not_panic() {
         }
     }
 
-    assert!(receiver.try_recv().is_err());
+    let mut received = 0;
+    while let Ok(event) = receiver.try_recv() {
+        received += 1;
+        match event {
+            CentralDelegateEvent::DescriptorNotified {
+                peripheral_uuid: ev_periph,
+                service_uuid: ev_svc,
+                descriptor_uuid: ev_desc,
+                error: ev_err,
+                orphaned_descriptor,
+                ..
+            }
+            | CentralDelegateEvent::DescriptorWritten {
+                peripheral_uuid: ev_periph,
+                service_uuid: ev_svc,
+                descriptor_uuid: ev_desc,
+                error: ev_err,
+                orphaned_descriptor,
+                ..
+            } => {
+                assert_eq!(ev_periph, peripheral_uuid);
+                assert_eq!(ev_svc, None);
+                assert_eq!(ev_desc, desc_uuid);
+                assert!(ev_err.is_some());
+                let orphaned = orphaned_descriptor.expect("expected orphaned descriptor");
+                let is_attached = std::ptr::eq(
+                    Retained::as_ptr(&orphaned),
+                    Retained::as_ptr(&Retained::into_super(attached_descriptor.clone())),
+                );
+                assert_eq!(
+                    internal.find_descriptor_mut_by_object(&orphaned).is_some(),
+                    is_attached
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(received, 8);
+}
+
+#[tokio::test]
+async fn orphaned_characteristic_callbacks_drain_waiters_without_resubmitting() {
+    let peripheral_uuid = Uuid::from_u128(0x3333_4444_5555_6666);
+    let service_uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+    let char_uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+    let peripheral = test_peripheral_with_uuid(peripheral_uuid);
+    std::mem::forget(peripheral.clone());
+
+    let char_cbuuid = uuid_to_cbuuid(char_uuid);
+    let characteristic = unsafe {
+        CBMutableCharacteristic::initWithType_properties_value_permissions(
+            CBMutableCharacteristic::alloc(),
+            &char_cbuuid,
+            CBCharacteristicProperties::Read | CBCharacteristicProperties::Notify,
+            None,
+            CBAttributePermissions::Readable,
+        )
+    };
+    assert!(unsafe { characteristic.service() }.is_none());
+    let cb_char: Retained<CBCharacteristic> = Retained::into_super(characteristic.clone());
+
+    let (event_sender, mut event_receiver) = mpsc::channel(4);
+    let mut internal =
+        PeripheralInternal::new(Retained::into_super(peripheral.clone()), event_sender);
+    let discovery = CoreBluetoothReplyFuture::default();
+    internal
+        .services_discovered_future_state
+        .push_back(discovery.get_state_clone());
+    internal.set_discovered_services(
+        HashMap::from([(service_uuid, make_test_service(service_uuid))]),
+        None,
+    );
+    internal.set_characteristics(
+        service_uuid,
+        HashMap::from([(char_uuid, cb_char.clone())]),
+        false,
+    );
+
+    let (sender, mut receiver) = mpsc::channel(8);
+    let delegate = CentralDelegate::new(sender);
+
+    unsafe {
+        delegate.peripheral_didDiscoverDescriptorsForCharacteristic_error(
+            &peripheral,
+            &characteristic,
+            None,
+        );
+    }
+    let desc_event = receiver
+        .try_recv()
+        .expect("expected fallback descriptor discovery event");
+    match desc_event {
+        CentralDelegateEvent::DiscoveredCharacteristicDescriptors {
+            service_uuid: None,
+            descriptors,
+            error: true,
+            orphaned_characteristic: Some(orphaned),
+            ..
+        } => {
+            assert!(descriptors.is_empty());
+            let (resolved_svc, resolved_char) = internal
+                .find_service_uuid_for_characteristic(&orphaned)
+                .expect("expected orphaned characteristic to resolve");
+            assert!(internal.set_characteristic_descriptors(
+                resolved_svc,
+                resolved_char,
+                descriptors,
+                true,
+            ));
+        }
+        other => panic!("unexpected descriptor discovery event: {other:?}"),
+    }
+    let discovery_reply = tokio::time::timeout(CALLBACK_TIMEOUT, discovery)
+        .await
+        .expect("discovery should complete after orphaned descriptor callback");
+    assert!(matches!(
+        discovery_reply,
+        CoreBluetoothReply::ServicesDiscovered(_, _)
+    ));
+
+    let read_waiter = CoreBluetoothReplyFuture::default();
+    internal
+        .services
+        .get_mut(&service_uuid)
+        .unwrap()
+        .characteristics
+        .get_mut(&char_uuid)
+        .unwrap()
+        .read_future_state
+        .push_back(read_waiter.get_state_clone());
+    unsafe {
+        delegate.peripheral_didUpdateValueForCharacteristic_error(
+            &peripheral,
+            &characteristic,
+            None,
+        );
+    }
+    let read_event = receiver.try_recv().expect("expected fallback read event");
+    match read_event {
+        CentralDelegateEvent::CharacteristicNotified {
+            service_uuid: None,
+            data,
+            error: Some(err_msg),
+            orphaned_characteristic: Some(orphaned),
+            ..
+        } => {
+            assert!(data.is_empty());
+            let (resolved_svc, resolved_char) = internal
+                .find_service_uuid_for_characteristic(&orphaned)
+                .expect("expected orphaned characteristic to resolve");
+            let state = internal
+                .services
+                .get_mut(&resolved_svc)
+                .unwrap()
+                .characteristics
+                .get_mut(&resolved_char)
+                .unwrap()
+                .read_future_state
+                .pop_front()
+                .expect("expected queued read waiter");
+            state
+                .lock()
+                .unwrap()
+                .set_reply(CoreBluetoothReply::Err(err_msg));
+        }
+        other => panic!("unexpected read event: {other:?}"),
+    }
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, read_waiter)
+            .await
+            .expect("read waiter should drain"),
+        CoreBluetoothReply::Err(_)
+    ));
+    assert!(event_receiver.try_recv().is_err());
+
+    let first_notify = CoreBluetoothReplyFuture::default();
+    let second_notify = CoreBluetoothReplyFuture::default();
+    let ch = internal
+        .services
+        .get_mut(&service_uuid)
+        .unwrap()
+        .characteristics
+        .get_mut(&char_uuid)
+        .unwrap();
+    ch.notification_requests
+        .push_back(PendingNotificationRequest {
+            enabled: true,
+            future: first_notify.get_state_clone(),
+        });
+    ch.notification_requests
+        .push_back(PendingNotificationRequest {
+            enabled: false,
+            future: second_notify.get_state_clone(),
+        });
+
+    unsafe {
+        delegate.peripheral_didUpdateNotificationStateForCharacteristic_error(
+            &peripheral,
+            &characteristic,
+            None,
+        );
+    }
+    let notify_event = receiver
+        .try_recv()
+        .expect("expected fallback notification state event");
+    match notify_event {
+        CentralDelegateEvent::CharacteristicNotificationStateUpdated {
+            service_uuid: None,
+            error: Some(err_msg),
+            orphaned_characteristic: Some(orphaned),
+            ..
+        } => {
+            let (resolved_svc, resolved_char) = internal
+                .find_service_uuid_for_characteristic(&orphaned)
+                .expect("expected orphaned characteristic to resolve");
+            internal.on_orphaned_notification_state_updated(resolved_svc, resolved_char, err_msg);
+        }
+        other => panic!("unexpected notification state event: {other:?}"),
+    }
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, first_notify)
+            .await
+            .expect("first notify waiter should drain"),
+        CoreBluetoothReply::Err(_)
+    ));
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, second_notify)
+            .await
+            .expect("queued tail notify waiter should drain instead of resubmitting"),
+        CoreBluetoothReply::Err(_)
+    ));
+    assert!(
+        internal
+            .services
+            .get(&service_uuid)
+            .unwrap()
+            .characteristics
+            .get(&char_uuid)
+            .unwrap()
+            .notification_requests
+            .is_empty()
+    );
+    assert!(peripheral.set_notify_calls().is_empty());
 }
 
 fn make_test_service(uuid: Uuid) -> Retained<CBService> {

@@ -23,6 +23,7 @@ use crate::api::{
     CharPropFlags, Characteristic, Descriptor, RetrievePeripheralsOptions, ScanFilter, Service,
     WriteType,
 };
+use crate::common::adapter_manager::PERIPHERAL_TIMEOUT;
 use futures::channel::mpsc::{self, Receiver, Sender};
 use futures::channel::oneshot;
 use futures::future::{self, Either};
@@ -47,6 +48,7 @@ use std::{
     pin::pin,
     sync::Arc,
     thread,
+    time::Instant,
 };
 use tokio::runtime;
 use uuid::Uuid;
@@ -216,6 +218,12 @@ struct PendingNotificationRequest {
     future: CoreBluetoothReplyStateShared,
 }
 
+impl PendingNotificationRequest {
+    fn is_abandoned(&self) -> bool {
+        Arc::strong_count(&self.future) == 1
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum CoreBluetoothReply {
     AdapterState(CBManagerState),
@@ -299,6 +307,7 @@ struct PeripheralInternal {
     pub read_rssi_future_state: VecDeque<CoreBluetoothReplyStateShared>,
     pub write_without_response_queue: VecDeque<PendingWriteWithoutResponse>,
     pub cancelling_connect: bool,
+    pub last_seen: Option<Instant>,
 }
 
 impl Debug for PeripheralInternal {
@@ -339,7 +348,40 @@ impl PeripheralInternal {
             read_rssi_future_state: VecDeque::with_capacity(4),
             write_without_response_queue: VecDeque::new(),
             cancelling_connect: false,
+            last_seen: Some(Instant::now()),
         }
+    }
+
+    pub(crate) fn find_service_uuid_for_characteristic(
+        &self,
+        cb_characteristic: &CBCharacteristic,
+    ) -> Option<(Uuid, Uuid)> {
+        let target = cb_characteristic as *const CBCharacteristic;
+        for (&service_uuid, service) in &self.services {
+            for (&characteristic_uuid, characteristic) in &service.characteristics {
+                if std::ptr::eq(Retained::as_ptr(&characteristic.characteristic), target) {
+                    return Some((service_uuid, characteristic_uuid));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn find_descriptor_mut_by_object(
+        &mut self,
+        cb_descriptor: &CBDescriptor,
+    ) -> Option<&mut DescriptorInternal> {
+        let target = cb_descriptor as *const CBDescriptor;
+        for service in self.services.values_mut() {
+            for characteristic in service.characteristics.values_mut() {
+                for descriptor in characteristic.descriptors.values_mut() {
+                    if std::ptr::eq(Retained::as_ptr(&descriptor.descriptor), target) {
+                        return Some(descriptor);
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn set_discovered_services(
@@ -645,6 +687,7 @@ impl PeripheralInternal {
             return false;
         }
         self.cancelling_connect = false;
+        self.last_seen = None;
         let mut sender = event_sender.clone();
         if let Err(e) = sender
             .send(CoreBluetoothEvent::DeviceConnected {
@@ -783,6 +826,18 @@ impl PeripheralInternal {
         // Enqueue before submitting so the request is owned by the queue
         // before CoreBluetooth can report on it.
         let was_empty = characteristic.notification_requests.is_empty();
+        if !was_empty
+            && characteristic.notification_requests.len()
+                == characteristic.notification_requests.capacity()
+        {
+            let head = characteristic.notification_requests.pop_front();
+            characteristic
+                .notification_requests
+                .retain(|queued| !queued.is_abandoned());
+            if let Some(head) = head {
+                characteristic.notification_requests.push_front(head);
+            }
+        }
         characteristic
             .notification_requests
             .push_back(PendingNotificationRequest {
@@ -819,7 +874,32 @@ impl PeripheralInternal {
             Some(error) => CoreBluetoothReply::Err(error),
             None => CoreBluetoothReply::Ok,
         });
+        while characteristic
+            .notification_requests
+            .front()
+            .is_some_and(PendingNotificationRequest::is_abandoned)
+        {
+            characteristic.notification_requests.pop_front();
+        }
         Self::submit_notification_request(&self.peripheral, characteristic);
+    }
+
+    pub(crate) fn on_orphaned_notification_state_updated(
+        &mut self,
+        service_uuid: Uuid,
+        characteristic_uuid: Uuid,
+        error: String,
+    ) {
+        let Some(service) = self.services.get_mut(&service_uuid) else {
+            return;
+        };
+        let Some(characteristic) = service.characteristics.get_mut(&characteristic_uuid) else {
+            return;
+        };
+        let reply = CoreBluetoothReply::Err(error);
+        for request in characteristic.notification_requests.drain(..) {
+            request.future.lock().unwrap().set_reply(reply.clone());
+        }
     }
 
     fn submit_notification_request(
@@ -1053,6 +1133,10 @@ pub enum CoreBluetoothMessage {
     ClearPeripherals {
         future: CoreBluetoothReplyStateShared,
     },
+    ForgetPeripherals {
+        uuids: Vec<Uuid>,
+        future: CoreBluetoothReplyStateShared,
+    },
 }
 
 #[derive(Debug)]
@@ -1083,6 +1167,9 @@ pub enum CoreBluetoothEvent {
         local_name: Option<String>,
         advertisement_name: Option<String>,
     },
+    DeviceSeen {
+        uuid: Uuid,
+    },
     DeviceConnected {
         uuid: Uuid,
     },
@@ -1092,6 +1179,17 @@ pub enum CoreBluetoothEvent {
     PeripheralsCleared {
         future: CoreBluetoothReplyStateShared,
     },
+    PeripheralsForgotten {
+        forgotten: Vec<Uuid>,
+        future: CoreBluetoothReplyStateShared,
+    },
+}
+
+struct DescriptorTarget {
+    service_uuid: Option<Uuid>,
+    characteristic_uuid: Option<Uuid>,
+    descriptor_uuid: Uuid,
+    orphaned_descriptor: Option<Retained<CBDescriptor>>,
 }
 
 impl CoreBluetoothInternal {
@@ -1273,7 +1371,15 @@ impl CoreBluetoothInternal {
             })
             .await;
         } else {
-            if local_name.is_some() || advertisement_name.is_some() {
+            if let Some(p) = self.peripherals.get_mut(&uuid)
+                && let Some(seen) = &mut p.last_seen
+            {
+                *seen = Instant::now();
+            }
+            if local_name.is_none() && advertisement_name.is_none() {
+                self.dispatch_event(CoreBluetoothEvent::DeviceSeen { uuid })
+                    .await;
+            } else {
                 self.dispatch_event(CoreBluetoothEvent::DeviceUpdated {
                     uuid,
                     local_name,
@@ -1321,28 +1427,40 @@ impl CoreBluetoothInternal {
     fn on_discovered_characteristic_descriptors(
         &mut self,
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
+        service_uuid: Option<Uuid>,
         characteristic_uuid: Uuid,
         descriptors: HashMap<Uuid, Retained<CBDescriptor>>,
         error: bool,
+        orphaned_characteristic: Option<Retained<CBCharacteristic>>,
     ) {
         trace!(
-            "Found descriptors for peripheral {} service {} characteristic {}:",
+            "Found descriptors for peripheral {} service {:?} characteristic {}:",
             peripheral_uuid, service_uuid, characteristic_uuid,
         );
         for id in descriptors.keys() {
             trace!("{}", id);
         }
-        if let Some(p) = self.peripherals.get_mut(&peripheral_uuid)
-            && !p.set_characteristic_descriptors(
-                service_uuid,
-                characteristic_uuid,
-                descriptors,
-                error,
-            )
-        {
+        let Some(p) = self.peripherals.get_mut(&peripheral_uuid) else {
+            return;
+        };
+        let Some((resolved_service_uuid, resolved_characteristic_uuid)) = service_uuid
+            .map(|svc| (svc, characteristic_uuid))
+            .or_else(|| {
+                orphaned_characteristic
+                    .as_deref()
+                    .and_then(|c| p.find_service_uuid_for_characteristic(c))
+            })
+        else {
+            return;
+        };
+        if !p.set_characteristic_descriptors(
+            resolved_service_uuid,
+            resolved_characteristic_uuid,
+            descriptors,
+            error,
+        ) {
             let reply = CoreBluetoothReply::Err(format!(
-                "Unknown descriptor relationship for service {service_uuid}, characteristic {characteristic_uuid}"
+                "Unknown descriptor relationship for service {resolved_service_uuid}, characteristic {resolved_characteristic_uuid}"
             ));
             for future in p.services_discovered_future_state.drain(..) {
                 future.lock().unwrap().set_reply(reply.clone());
@@ -1466,26 +1584,60 @@ impl CoreBluetoothInternal {
     fn on_characteristic_notification_state_updated(
         &mut self,
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
+        service_uuid: Option<Uuid>,
         characteristic_uuid: Uuid,
         error: Option<String>,
+        orphaned_characteristic: Option<Retained<CBCharacteristic>>,
     ) {
-        if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
-            peripheral.on_notification_state_updated(service_uuid, characteristic_uuid, error);
+        let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) else {
+            return;
+        };
+        match service_uuid {
+            Some(service_uuid) => {
+                peripheral.on_notification_state_updated(service_uuid, characteristic_uuid, error);
+            }
+            None => {
+                if let Some((resolved_service_uuid, resolved_characteristic_uuid)) =
+                    orphaned_characteristic
+                        .as_deref()
+                        .and_then(|c| peripheral.find_service_uuid_for_characteristic(c))
+                {
+                    peripheral.on_orphaned_notification_state_updated(
+                        resolved_service_uuid,
+                        resolved_characteristic_uuid,
+                        error.unwrap_or_else(|| {
+                            "Characteristic has no associated service".to_string()
+                        }),
+                    );
+                }
+            }
         }
     }
 
     async fn on_characteristic_read(
         &mut self,
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
+        service_uuid: Option<Uuid>,
         characteristic_uuid: Uuid,
         data: Vec<u8>,
         error: Option<String>,
+        orphaned_characteristic: Option<Retained<CBCharacteristic>>,
     ) {
-        if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid)
-            && let Some(service) = peripheral.services.get_mut(&service_uuid)
-            && let Some(characteristic) = service.characteristics.get_mut(&characteristic_uuid)
+        let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) else {
+            return;
+        };
+        let Some((resolved_service_uuid, resolved_characteristic_uuid)) = service_uuid
+            .map(|svc| (svc, characteristic_uuid))
+            .or_else(|| {
+                orphaned_characteristic
+                    .as_deref()
+                    .and_then(|c| peripheral.find_service_uuid_for_characteristic(c))
+            })
+        else {
+            return;
+        };
+        if let Some(service) = peripheral.services.get_mut(&resolved_service_uuid)
+            && let Some(characteristic) = service.characteristics.get_mut(&resolved_characteristic_uuid)
         {
             trace!("Got read event!");
             if let Some(error) = error {
@@ -1515,8 +1667,8 @@ impl CoreBluetoothInternal {
             } else if let Err(e) = peripheral
                 .event_sender
                 .send(PeripheralEventInternal::Notification(
-                    characteristic_uuid,
-                    service_uuid,
+                    resolved_characteristic_uuid,
+                    resolved_service_uuid,
                     data,
                 ))
                 .await
@@ -1529,13 +1681,29 @@ impl CoreBluetoothInternal {
     fn on_characteristic_written(
         &mut self,
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
+        service_uuid: Option<Uuid>,
         characteristic_uuid: Uuid,
         error: Option<String>,
+        orphaned_characteristic: Option<Retained<CBCharacteristic>>,
     ) {
-        if let Some(characteristic) =
-            self.get_characteristic(peripheral_uuid, service_uuid, characteristic_uuid)
-        {
+        let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) else {
+            return;
+        };
+        let Some((resolved_service_uuid, resolved_characteristic_uuid)) = service_uuid
+            .map(|svc| (svc, characteristic_uuid))
+            .or_else(|| {
+                orphaned_characteristic
+                    .as_deref()
+                    .and_then(|c| peripheral.find_service_uuid_for_characteristic(c))
+            })
+        else {
+            return;
+        };
+        if let Some(characteristic) = self.get_characteristic(
+            peripheral_uuid,
+            resolved_service_uuid,
+            resolved_characteristic_uuid,
+        ) {
             trace!("Got written event!");
             if let Some(state) = characteristic.write_future_state.pop_front() {
                 state.lock().unwrap().set_reply(match error {
@@ -1550,6 +1718,9 @@ impl CoreBluetoothInternal {
         trace!("Trying to connect peripheral!");
         if let Some(p) = self.peripherals.get_mut(&peripheral_uuid) {
             trace!("Connecting peripheral!");
+            if let Some(seen) = &mut p.last_seen {
+                *seen = Instant::now();
+            }
             if p.cancelling_connect {
                 p.deferred_connect_future_state.push_back(fut);
             } else {
@@ -1601,6 +1772,28 @@ impl CoreBluetoothInternal {
                 .unwrap()
                 .set_reply(CoreBluetoothReply::State(CBPeripheralState::Disconnected));
         }
+    }
+
+    fn forget_peripherals(&mut self, uuids: Vec<Uuid>) -> Vec<Uuid> {
+        let mut forgotten = Vec::with_capacity(uuids.len());
+        for uuid in uuids {
+            if let Some(p) = self.peripherals.get(&uuid)
+                && (unsafe { p.peripheral.state() } != CBPeripheralState::Disconnected
+                    || !p.connected_future_state.is_empty()
+                    || !p.deferred_connect_future_state.is_empty()
+                    || p.cancelling_connect
+                    || !p
+                        .last_seen
+                        .is_some_and(|seen| seen.elapsed() >= PERIPHERAL_TIMEOUT))
+            {
+                continue;
+            }
+            if let Some(mut p) = self.peripherals.remove(&uuid) {
+                p.drain_pending_operations("Peripheral no longer available");
+            }
+            forgotten.push(uuid);
+        }
+        forgotten
     }
 
     fn write_value(
@@ -1826,17 +2019,28 @@ impl CoreBluetoothInternal {
     async fn on_descriptor_read(
         &mut self,
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
-        descriptor_uuid: Uuid,
+        target: DescriptorTarget,
         data: Vec<u8>,
         error: Option<String>,
     ) {
-        if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid)
-            && let Some(service) = peripheral.services.get_mut(&service_uuid)
-            && let Some(characteristic) = service.characteristics.get_mut(&characteristic_uuid)
-            && let Some(descriptor) = characteristic.descriptors.get_mut(&descriptor_uuid)
+        let descriptor = if let (Some(service_uuid), Some(characteristic_uuid)) =
+            (target.service_uuid, target.characteristic_uuid)
         {
+            self.get_descriptor(
+                peripheral_uuid,
+                service_uuid,
+                characteristic_uuid,
+                target.descriptor_uuid,
+            )
+        } else {
+            self.peripherals.get_mut(&peripheral_uuid).and_then(|p| {
+                target
+                    .orphaned_descriptor
+                    .as_deref()
+                    .and_then(|d| p.find_descriptor_mut_by_object(d))
+            })
+        };
+        if let Some(descriptor) = descriptor {
             trace!("Got read event!");
             if let Some(error) = error {
                 if let Some(state) = descriptor.read_future_state.pop_front() {
@@ -1864,17 +2068,27 @@ impl CoreBluetoothInternal {
     fn on_descriptor_written(
         &mut self,
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
-        descriptor_uuid: Uuid,
+        target: DescriptorTarget,
         error: Option<String>,
     ) {
-        if let Some(descriptor) = self.get_descriptor(
-            peripheral_uuid,
-            service_uuid,
-            characteristic_uuid,
-            descriptor_uuid,
-        ) {
+        let descriptor = if let (Some(service_uuid), Some(characteristic_uuid)) =
+            (target.service_uuid, target.characteristic_uuid)
+        {
+            self.get_descriptor(
+                peripheral_uuid,
+                service_uuid,
+                characteristic_uuid,
+                target.descriptor_uuid,
+            )
+        } else {
+            self.peripherals.get_mut(&peripheral_uuid).and_then(|p| {
+                target
+                    .orphaned_descriptor
+                    .as_deref()
+                    .and_then(|d| p.find_descriptor_mut_by_object(d))
+            })
+        };
+        if let Some(descriptor) = descriptor {
             trace!("Got written event!");
             if let Some(state) = descriptor.write_future_state.pop_front() {
                 state.lock().unwrap().set_reply(match error {
@@ -1949,11 +2163,13 @@ impl CoreBluetoothInternal {
             let local_name = peripheral_name.map(|name| name.to_string());
             let event_receiver = if let Some(existing) = self.peripherals.get_mut(&uuid) {
                 existing.peripheral = peripheral;
+                existing.last_seen = None;
                 None
             } else {
                 let (event_sender, event_receiver) = mpsc::channel(256);
-                self.peripherals
-                    .insert(uuid, PeripheralInternal::new(peripheral, event_sender));
+                let mut internal = PeripheralInternal::new(peripheral, event_sender);
+                internal.last_seen = None;
+                self.peripherals.insert(uuid, internal);
                 Some(event_receiver)
             };
             peripherals.push(RetrievedPeripheral {
@@ -2001,8 +2217,8 @@ impl CoreBluetoothInternal {
                     CentralDelegateEvent::DiscoveredCharacteristics{peripheral_uuid, service_uuid, characteristics, error} => {
                         self.on_discovered_characteristics(peripheral_uuid, service_uuid, characteristics, error)
                     }
-                    CentralDelegateEvent::DiscoveredCharacteristicDescriptors{peripheral_uuid, service_uuid, characteristic_uuid, descriptors, error} => {
-                        self.on_discovered_characteristic_descriptors(peripheral_uuid, service_uuid, characteristic_uuid, descriptors, error)
+                    CentralDelegateEvent::DiscoveredCharacteristicDescriptors{peripheral_uuid, service_uuid, characteristic_uuid, descriptors, error, orphaned_characteristic} => {
+                        self.on_discovered_characteristic_descriptors(peripheral_uuid, service_uuid, characteristic_uuid, descriptors, error, orphaned_characteristic)
                     }
                     CentralDelegateEvent::ConnectedDevice{peripheral_uuid} => {
                         self.on_peripheral_connect(peripheral_uuid).await
@@ -2018,20 +2234,23 @@ impl CoreBluetoothInternal {
                         service_uuid,
                         characteristic_uuid,
                         error,
-                     } => self.on_characteristic_notification_state_updated(peripheral_uuid, service_uuid, characteristic_uuid, error),
+                        orphaned_characteristic,
+                     } => self.on_characteristic_notification_state_updated(peripheral_uuid, service_uuid, characteristic_uuid, error, orphaned_characteristic),
                     CentralDelegateEvent::CharacteristicNotified{
                         peripheral_uuid,
                         service_uuid,
                         characteristic_uuid,
                         data,
                         error,
-                     } => self.on_characteristic_read(peripheral_uuid, service_uuid,characteristic_uuid, data, error).await,
+                        orphaned_characteristic,
+                     } => self.on_characteristic_read(peripheral_uuid, service_uuid, characteristic_uuid, data, error, orphaned_characteristic).await,
                     CentralDelegateEvent::CharacteristicWritten{
                         peripheral_uuid,
                         service_uuid,
                         characteristic_uuid,
                         error,
-                    } => self.on_characteristic_written(peripheral_uuid, service_uuid, characteristic_uuid, error),
+                        orphaned_characteristic,
+                    } => self.on_characteristic_written(peripheral_uuid, service_uuid, characteristic_uuid, error, orphaned_characteristic),
                     CentralDelegateEvent::ManufacturerData{peripheral_uuid, manufacturer_id, data, rssi} => {
                         self.on_manufacturer_data(peripheral_uuid, manufacturer_id, data, rssi).await
                     },
@@ -2051,14 +2270,35 @@ impl CoreBluetoothInternal {
                         descriptor_uuid,
                         data,
                         error,
-                     } => self.on_descriptor_read(peripheral_uuid, service_uuid, characteristic_uuid, descriptor_uuid, data, error).await,
+                        orphaned_descriptor,
+                     } => self.on_descriptor_read(
+                        peripheral_uuid,
+                        DescriptorTarget {
+                            service_uuid,
+                            characteristic_uuid,
+                            descriptor_uuid,
+                            orphaned_descriptor,
+                        },
+                        data,
+                        error,
+                    ).await,
                     CentralDelegateEvent::DescriptorWritten{
                         peripheral_uuid,
                         service_uuid,
                         characteristic_uuid,
                         descriptor_uuid,
                         error,
-                    } => self.on_descriptor_written(peripheral_uuid, service_uuid, characteristic_uuid, descriptor_uuid, error),
+                        orphaned_descriptor,
+                    } => self.on_descriptor_written(
+                        peripheral_uuid,
+                        DescriptorTarget {
+                            service_uuid,
+                            characteristic_uuid,
+                            descriptor_uuid,
+                            orphaned_descriptor,
+                        },
+                        error,
+                    ),
                     CentralDelegateEvent::TxPowerLevel{peripheral_uuid, tx_power_level} => {
                         self.on_tx_power_level(peripheral_uuid, tx_power_level).await
                     },
@@ -2136,6 +2376,14 @@ impl CoreBluetoothInternal {
                         }
                         self.peripherals.clear();
                         let event = CoreBluetoothEvent::PeripheralsCleared {
+                            future: future.clone(),
+                        };
+                        self.dispatch_reply_event(event, future).await;
+                    }
+                    CoreBluetoothMessage::ForgetPeripherals { uuids, future } => {
+                        let forgotten = self.forget_peripherals(uuids);
+                        let event = CoreBluetoothEvent::PeripheralsForgotten {
+                            forgotten,
                             future: future.clone(),
                         };
                         self.dispatch_reply_event(event, future).await;

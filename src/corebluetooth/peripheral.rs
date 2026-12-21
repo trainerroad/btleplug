@@ -51,7 +51,7 @@ const MAX_ADVERTISEMENT_DATA_ENTRIES: usize = 64;
     serde(crate = "serde_cr")
 )]
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct PeripheralId(Uuid);
+pub struct PeripheralId(pub(super) Uuid);
 
 impl Display for PeripheralId {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
@@ -183,25 +183,30 @@ impl Peripheral {
                         data,
                         rssi,
                     )) => {
-                        let mut properties = shared.properties.lock().unwrap();
-                        properties.rssi = Some(rssi);
-                        insert_advertisement_entry(
-                            &mut properties.manufacturer_data,
-                            manufacturer_id,
-                            data,
-                        );
+                        let manufacturer_data = {
+                            let mut properties = shared.properties.lock().unwrap();
+                            properties.rssi = Some(rssi);
+                            insert_advertisement_entry(
+                                &mut properties.manufacturer_data,
+                                manufacturer_id,
+                                data,
+                            );
+                            properties.manufacturer_data.clone()
+                        };
                         shared.emit_event(CentralEvent::ManufacturerDataAdvertisement {
                             id: shared.uuid.into(),
-                            manufacturer_data: properties.manufacturer_data.clone(),
+                            manufacturer_data,
                         });
                     }
                     Some(PeripheralEventInternal::ServiceData(service_data, rssi)) => {
-                        let mut properties = shared.properties.lock().unwrap();
-                        properties.rssi = Some(rssi);
-                        merge_advertisement_data(
-                            &mut properties.service_data,
-                            service_data.clone(),
-                        );
+                        {
+                            let mut properties = shared.properties.lock().unwrap();
+                            properties.rssi = Some(rssi);
+                            merge_advertisement_data(
+                                &mut properties.service_data,
+                                service_data.clone(),
+                            );
+                        }
 
                         shared.emit_event(CentralEvent::ServiceDataAdvertisement {
                             id: shared.uuid.into(),
@@ -209,9 +214,11 @@ impl Peripheral {
                         });
                     }
                     Some(PeripheralEventInternal::Services(services, rssi)) => {
-                        let mut properties = shared.properties.lock().unwrap();
-                        properties.rssi = Some(rssi);
-                        properties.services = services.clone();
+                        {
+                            let mut properties = shared.properties.lock().unwrap();
+                            properties.rssi = Some(rssi);
+                            properties.services = services.clone();
+                        }
 
                         shared.emit_event(CentralEvent::ServicesAdvertisement {
                             id: shared.uuid.into(),
@@ -974,6 +981,11 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn connect(&self) -> Result<()> {
+        let _connection_guard = self
+            .shared
+            .manager
+            .upgrade()
+            .map(|manager| manager.track_connection_operation(&self.shared.uuid.into()));
         let fut = CoreBluetoothReplyFuture::default();
         let fut_state = fut.get_state_clone();
         let mut cancel_guard = ConnectCancelGuard {
@@ -1005,6 +1017,11 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn disconnect(&self) -> Result<()> {
+        let _connection_guard = self
+            .shared
+            .manager
+            .upgrade()
+            .map(|manager| manager.track_connection_operation(&self.shared.uuid.into()));
         let fut = CoreBluetoothReplyFuture::default();
         self.shared
             .message_sender
