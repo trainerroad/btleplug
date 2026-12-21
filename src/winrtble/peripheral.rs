@@ -311,8 +311,7 @@ impl Peripheral {
         if let Ok(manufacturer_data) = advertisement.ManufacturerData()
             && manufacturer_data.Size().unwrap() > 0
         {
-            let mut manufacturer_data_guard = self.shared.latest_manufacturer_data.write().unwrap();
-            *manufacturer_data_guard = manufacturer_data
+            let manufacturer_data: HashMap<u16, Vec<u8>> = manufacturer_data
                 .into_iter()
                 .map(|d| {
                     let manufacturer_id = d.CompanyId().unwrap();
@@ -321,11 +320,12 @@ impl Peripheral {
                     (manufacturer_id, data)
                 })
                 .collect();
+            *self.shared.latest_manufacturer_data.write().unwrap() = manufacturer_data.clone();
 
             // Emit event of newly received advertisement
             self.emit_event(CentralEvent::ManufacturerDataAdvertisement {
                 id: self.shared.address.into(),
-                manufacturer_data: manufacturer_data_guard.clone(),
+                manufacturer_data,
             });
         }
 
@@ -394,9 +394,7 @@ impl Peripheral {
             }
 
             if found_service_data {
-                let mut service_data_guard = self.shared.latest_service_data.write().unwrap();
-
-                *service_data_guard = data_sections
+                let service_data: HashMap<Uuid, Vec<u8>> = data_sections
                     .into_iter()
                     .filter_map(|d| {
                         let data = utils::to_vec(&d.Data().ok()?);
@@ -404,11 +402,12 @@ impl Peripheral {
                         parse_service_data(data_type, &data)
                     })
                     .collect();
+                *self.shared.latest_service_data.write().unwrap() = service_data.clone();
 
                 // Emit event of newly received advertisement
                 self.emit_event(CentralEvent::ServiceDataAdvertisement {
                     id: self.shared.address.into(),
-                    service_data: service_data_guard.clone(),
+                    service_data,
                 });
             }
         }
@@ -710,6 +709,11 @@ impl ApiPeripheral for Peripheral {
     /// Ok there has been successful connection. Note that peripherals allow only one connection at
     /// a time. Operations that attempt to communicate with a device will fail until it is connected.
     async fn connect(&self) -> Result<()> {
+        let _connection_operation = self
+            .shared
+            .adapter
+            .upgrade()
+            .map(|adapter| adapter.track_connection_operation(&self.id()));
         let (attempt_id, mut disconnect_rx, attempt_link_lost, attempt_mtu) = {
             let mut device_guard = self.shared.device.lock().await;
             if let Some(d) = &*device_guard
@@ -828,6 +832,11 @@ impl ApiPeripheral for Peripheral {
 
     /// Terminates a connection to the device. This is a synchronous operation.
     async fn disconnect(&self) -> Result<()> {
+        let _connection_operation = self
+            .shared
+            .adapter
+            .upgrade()
+            .map(|adapter| adapter.track_connection_operation(&self.id()));
         // Wake any in-flight connect() or discover_services() immediately so they drop
         // their attempt or release the device lock without waiting for pending GATT I/O.
         self.shared.bump_disconnect();
